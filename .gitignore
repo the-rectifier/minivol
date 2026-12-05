@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+
+# Output Minidumps and memory images
+*.dmp
+*.raw
+*.mem
+*.vmem
+*.lime
+
+# macOS
+.DS_Store
