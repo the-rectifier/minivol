@@ -384,6 +384,9 @@ class MinidumpBuilder:
         self._on_step = on_step or (lambda step: None)
         # What went into the dump, filled in by build() for the summary.
         self.stats: dict[str, int] = {}
+        # The process's VADs sorted by start, loaded on first use.
+        self._vads: list[extensions.MMVAD] | None = None
+        self._vad_starts: list[int] = []
         self.image = image
         self.ctx = session.ctx
         self.kernel = session.kernel
@@ -458,9 +461,10 @@ class MinidumpBuilder:
     def _read_stack(self, thread: extensions.ETHREAD, rsp: int) -> bytes:
         """The used part of the thread's user stack, Rsp up to TEB.NtTib.StackBase.
 
-        Empty (the thread is still listed, just without stack memory) when the
-        TEB is missing or paged out, or Rsp isn't inside [StackLimit, StackBase):
-        a garbage Rsp must not turn into a multi-GB read.
+        If the TEB is paged out, the stack's VAD stands in for it (see
+        _stack_from_vad()). Empty (the thread is still listed, just without
+        stack memory) when there's no TEB or Rsp isn't inside the stack: a
+        garbage Rsp must not turn into a multi-GB read.
         """
         teb = thread.Tcb.Teb
         if not teb:
@@ -473,8 +477,7 @@ class MinidumpBuilder:
             )
             stack_base, stack_limit = int(nt_tib.StackBase), int(nt_tib.StackLimit)
         except exceptions.InvalidAddressException:
-            vollog.debug(f"TEB of thread {thread.Cid.UniqueThread} is unreadable")
-            return b""
+            return self._stack_from_vad(thread, rsp)
         if not stack_limit <= rsp < stack_base:
             vollog.debug(
                 f"Thread {thread.Cid.UniqueThread}: Rsp {rsp:#x} outside its stack "
@@ -482,6 +485,35 @@ class MinidumpBuilder:
             )
             return b""
         # pad: paged-out stack pages come back as zeros instead of failing
+        return self.proc_layer.read(rsp, stack_base - rsp, pad=True)
+
+    def _stack_from_vad(self, thread: extensions.ETHREAD, rsp: int) -> bytes:
+        """Stack read without the TEB: Rsp up to the end of the VAD holding it.
+
+        A thread's stack is its own private VAD, and StackBase is that VAD's end
+        (true for every thread with a readable TEB in testing). Only private
+        VADs are trusted, capped at MAX_STACK, in case Rsp points elsewhere.
+        """
+        MAX_STACK = 64 * 1024 * 1024
+        tid = thread.Cid.UniqueThread
+        if self._vads is None:
+            self._vads = sorted(
+                self.proc.get_vad_root().traverse(), key=lambda v: v.get_start()
+            )
+            self._vad_starts = [v.get_start() for v in self._vads]
+        i = bisect.bisect_right(self._vad_starts, rsp) - 1
+        vad = self._vads[i] if i >= 0 else None
+        if vad is None or not vad.get_start() <= rsp <= vad.get_end():
+            vollog.debug(f"TEB of thread {tid} unreadable and Rsp {rsp:#x} is in no VAD")
+            return b""
+        stack_base = vad.get_end() + 1
+        if vad.has_member("Subsection") or stack_base - rsp > MAX_STACK:
+            vollog.debug(
+                f"TEB of thread {tid} unreadable and Rsp {rsp:#x}'s VAD doesn't "
+                "look like a stack"
+            )
+            return b""
+        vollog.debug(f"TEB of thread {tid} unreadable; stack taken from its VAD")
         return self.proc_layer.read(rsp, stack_base - rsp, pad=True)
 
     @staticmethod
@@ -548,6 +580,9 @@ class MinidumpBuilder:
         ).size
 
         _module_list: list[MINIDUMP_MODULE] = []
+        # A module is mapped by an image VAD starting at DllBase; its file name
+        # is a last resort when the loader's name strings are paged out.
+        vads_by_start = {v.get_start(): v for v in self.proc.get_vad_root().traverse()}
 
         for module in self.proc.load_order_modules():
             minidump_module = MINIDUMP_MODULE()
@@ -557,7 +592,9 @@ class MinidumpBuilder:
             minidump_module.TimeDateStamp = module.TimeDateStamp
 
             # The name strings live in user memory and may be paged out; fall back
-            # to the short name, then to a placeholder, rather than dropping the module.
+            # to the short name, then the mapped file's name (kernel memory, so
+            # almost always readable), then a placeholder, rather than dropping
+            # the module.
             module_name = None
             for name_field in ("FullDllName", "BaseDllName"):
                 try:
@@ -565,6 +602,8 @@ class MinidumpBuilder:
                     break
                 except exceptions.InvalidAddressException:
                     continue
+            if module_name is None:
+                module_name = self._vad_file_name(vads_by_start.get(int(module.DllBase)))
             if module_name is None:
                 module_name = f"<unreadable module at {module.DllBase:#x}>"
             minidump_module._module_name = create_minidump_string(module_name)
@@ -611,6 +650,19 @@ class MinidumpBuilder:
             _module_list.append(minidump_module)
 
         return _module_list
+
+    @staticmethod
+    def _vad_file_name(vad: extensions.MMVAD | None) -> str | None:
+        """Name of the file a VAD maps, e.g. \\Windows\\System32\\ntdll.dll
+        (no drive letter), or None."""
+        if vad is None:
+            return None
+        try:
+            name = vad.get_file_name()
+        except exceptions.InvalidAddressException:
+            return None
+        # Not-a-file VADs return a renderers.NotApplicableValue, not a str.
+        return name if isinstance(name, str) and name else None
 
     def gather_unloaded_modules(self) -> list[MINIDUMP_UNLOADED_MODULE]:
         RTL_UNLOAD_EVENT_TRACE_NUMBER = 64
@@ -678,6 +730,27 @@ class MinidumpBuilder:
 
         return _unloaded_modules
 
+    def _process_cpu_ticks(self) -> tuple[int, int]:
+        """(user, kernel) CPU time of the whole process, in clock ticks.
+
+        KPROCESS.UserTime/KernelTime only hold the time of threads that have
+        already exited: a thread's time is added to them when it leaves
+        KPROCESS.ThreadListHead. Like GetProcessTimes(), add the threads still
+        on that list. (EPROCESS.ThreadListHead also keeps exited threads until
+        they're freed, so summing it would count those twice.)
+        """
+        user, kernel = int(self.proc.Pcb.UserTime), int(self.proc.Pcb.KernelTime)
+        try:
+            for kthread in self.proc.Pcb.ThreadListHead.to_list(
+                f"{self.kernel.symbol_table_name}{constants.BANG}_KTHREAD",
+                "ThreadListEntry",
+            ):
+                user += int(kthread.UserTime)
+                kernel += int(kthread.KernelTime)
+        except exceptions.InvalidAddressException:
+            vollog.debug("KPROCESS thread list unreadable; process times exclude live threads")
+        return user, kernel
+
     def gather_misc_info(self) -> bytes:
         MINIDUMP_MISC1_PROCESS_ID = 0x00000001
         MINIDUMP_MISC1_PROCESS_TIMES = 0x00000002
@@ -697,11 +770,12 @@ class MinidumpBuilder:
         minidump_misc_info_2.ProcessCreateTime = (
             self.proc.CreateTime.QuadPart - UNIX_EPOCH_AS_FILETIME
         ) // 10_000_000
+        user_ticks, kernel_ticks = self._process_cpu_ticks()
         minidump_misc_info_2.ProcessUserTime = (
-            self.proc.Pcb.UserTime * self.image.max_increment // 10_000_000
+            user_ticks * self.image.max_increment // 10_000_000
         )
         minidump_misc_info_2.ProcessKernelTime = (
-            self.proc.Pcb.KernelTime * self.image.max_increment // 10_000_000
+            kernel_ticks * self.image.max_increment // 10_000_000
         )
 
         if self.image.cpu_mhz is not None:
